@@ -1,520 +1,174 @@
-# Bivariate Hawkes model of BTCEUR trade flow (Binance spot, October 2026)
+# Order-flow clustering is same-side, millisecond-scale, and far from critical — at that scale
 
-A GPU-accelerated bivariate Hawkes process fitted to one month of
-aggressor-signed trades, with an out-of-sample test and time-rescaling
-(QQ) diagnostics. The work is motivated by the "unified theory of order
-flow" line of research (core flow, reaction flow, Hawkes processes), but
-**this repository tests only a single-exponential bivariate model on one
-instrument and one month**. Section 9 says what that does and does not
-tell us about the paper.
+**Question:** when BTC/EUR trades cluster in time, is it buys triggering buys and sells triggering sells (same-side excitation), or buys triggering sells and vice versa (cross-excitation)? And at what timescale does the clustering live? This matters for the "unified theory of order flow" research programme, which models signed order flow with Hawkes processes and predicts near-critical, long-memory behaviour.
 
-## Contents
+**Answer (validated result, October 2026):** at the timescale a single-exponential kernel can see, clustering is overwhelmingly same-side and very fast. Fitting a bivariate Hawkes process to **536,149 aggressor-signed events**:
 
--   [Summary of findings](#1-summary-of-findings)
--   [Data](#2-data)
--   [Model](#3-model)
--   [Implementation and validation](#4-implementation-and-validation)
--   [Results: full-month fit](#5-results-full-month-fit)
--   [Out-of-sample evaluation](#6-out-of-sample-evaluation)
--   [Time-rescaling diagnostics and QQ
-    plots](#7-time-rescaling-diagnostics-and-qq-plots)
--   [Interpretation](#8-interpretation)
--   [Limitations](#9-limitations-and-what-this-does-not-show)
--   [Next steps](#10-next-steps-not-yet-done)
--   [Reproducing](#11-reproducing)
--   [Appendix: formulas](#appendix-formulas)
+- **Same-side branching ≈ 0.49 (buy→buy) and 0.43 (sell→sell); cross-branching ≈ 0.004–0.005** — same-side excitation is roughly **100× cross-excitation**. Within milliseconds, buys and sells behave almost like two separate processes.
+- **Memory is ~2.4 ms** (β ≈ 413/s, half-life ≈ 1.7 ms). All the clustering this model finds is at the millisecond scale.
+- **Spectral radius 0.49** — stable and far from critical *at this scale*, even though the parameterisation allowed near-criticality (row sums up to ~0.9999) and the optimiser did not choose it.
+- **Out of sample**, the model beats a Poisson baseline by **3.4 nats/event**, and beats an oracle Poisson given the test-period rates by 3.3 nats/event — the gain is clustering, not the average rate.
+- **But the diagnostics reject the model as a complete description** (time-rescaling QQ plots, mean z ≈ 0.8, a plateau at exactly 1 − exp(−branching ratio)). A single memory timescale and a constant baseline are too restrictive. I treat that rejection as a result, not an embarrassment: it tells me where the model class breaks.
 
-------------------------------------------------------------------------
+**Ongoing extension (preliminary, not yet a result):** a newer notebook (`bivariate_hawkes_process_v5.ipynb`) extends this to 3 months / 1.96M events with per-source decay rates, a K=3 sum-of-exponentials kernel, and an hourly baseline. Its slowest kernel (~84 s timescale) *suggests* cross-excitation may emerge at minute scale (sell→buy branching ~0.20 in that fit) — which would qualify the headline above by timescale. **That fit did not converge** (all starts hit the iteration cap with large gradient norms and boundary saturation), so I do not quote its numbers as findings yet. Details and status below.
 
-## 1. Summary of findings
+> **Status:** October single-kernel study = canonical, validated. v5 multi-kernel study = work in progress, unconverged. This README keeps the two clearly separated.
 
-1.  **Same-side excitation dominates cross-side excitation by about two
-    orders of magnitude.** Buy→buy and sell→sell branching are 0.49 and
-    0.43; buy→sell and sell→buy are 0.004 to 0.005 (ratio about 104 to 1
-    on the full month, 200 to 1 and 420 to 1 when fitted on the first 21
-    days only).
-2.  **All the clustering is at the millisecond scale.** The fitted decay
-    rate is β ≈ 413 per second (time constant ≈ 2.4 ms, half-life ≈ 1.7
-    ms).
-3.  **The model is stable and far from critical at this scale:**
-    spectral radius 0.49 (0.44 on the 21-day fit).
-4.  **Out of sample the Hawkes model beats a Poisson model by about 3.4
-    nats per event**, and beats a Poisson model that is *given the
-    test-period rates* by about 3.3 nats per event, so the gain comes
-    from clustering and not from the average rate.
-5.  **The time-rescaling QQ plots reject the model as a complete
-    description.** The rescaled intervals have mean 0.83 (buy) and 0.80
-    (sell), not 1. The exponential QQ plots bend sharply above the
-    diagonal in the upper tail, and the uniform QQ plots show a plateau
-    whose height equals 1 − exp(−branching ratio). This points to (a) a
-    single memory time scale being too restrictive and (b) a constant
-    baseline being too restrictive.
-6.  **The cross-excitation values are not stable across fitting
-    windows** (see Section 5), so the claim is "cross excitation is much
-    smaller than same-side excitation", not "cross excitation equals
-    0.0047".
-7.  An earlier version of the likelihood had a bug that produced a
-    spurious one-directional 0.46 buy→sell excitation. It was replaced
-    and validated (Section 4). Numbers from that version are discarded.
+---
 
-------------------------------------------------------------------------
+## Key findings (canonical: October 2026, single-exponential kernel)
 
-## 2. Data
+Data: Binance spot BTCEUR trades, 2026-10-01 to 2026-10-31, 685,061 raw prints → 536,149 events after merging prints on (timestamp, side). Signing: `is_buyer_maker == True` means the buyer was resting, so the aggressor was a seller.
 
-  ------------------------------------------------------------------------
-  Item        Value
-  ----------- ------------------------------------------------------------
-  Source file `BTCEUR-trades-2026-10.csv` (Binance spot trade archive)
+**Full-month fit** (shared β, constant baseline, MLE via L-BFGS-B with autograd gradients, 6–12 starts):
 
-  Columns     trade_id, price, qty, quote_qty, timestamp, is_buyer_maker,
-              is_best_match
+| Parameter | Value |
+|---|---|
+| μ_buy, μ_sell | 0.0480, 0.0591 /s |
+| α_bb, α_bs | 202.64, 1.954 /s |
+| α_sb, α_ss | 1.705, 178.40 /s |
+| β | 412.68 /s (time constant 2.4 ms) |
+| Negative log-likelihood | 105,303.24 |
 
-  Period      2026-10-01 00:00:01 UTC to 2026-10-31 23:59:58 UTC (T =
-              2,678,397 s ≈ 31.0 days)
+**Branching matrix** `[[bb, bs], [sb, ss]]` (rows = target, columns = source; entry = expected type-i events triggered by one type-j event):
 
-  Timestamp   microseconds
-  unit        
+```text
+[[0.4910, 0.0047],
+ [0.0041, 0.4323]]          spectral radius = 0.4914
+```
 
-  Raw trades  685,061 (no missing values after cleaning)
-  ------------------------------------------------------------------------
+- Same:cross ratio ≈ **104:1** both directions; same-side is ~98–99% of total excitation. (In the unified-theory notation this ratio corresponds to a very high κ ≈ 0.98, but that paper defines κ assuming the sum channel is critical; here the sum is ≈0.49, so only the ratio is comparable.)
+- Mean cluster size 1/(1 − B_ii): 1.96 (buy), 1.76 (sell).
+- **Window stability:** refitting on the first 21 days moves same-side entries ~10% and β ~15%, but cross entries move 2–4× (0.0011–0.0020). So the defensible claim is "cross-excitation is ~two orders of magnitude smaller than same-side," not a precise cross value. **No standard errors yet** — see Limitations.
 
-**Signing.** `is_buyer_maker == True` means the buyer was the resting
-order, so the **aggressor was a seller** (direction −1). `False` means
-an aggressive buyer (+1).
+**Out of sample** (train 21 days / 314,031 events, test 10 days / 222,118 events, state carried across the cutoff; test period was 49% busier):
 
-**Event construction.** Prints are merged on **(timestamp, side)**: one
-event per unique timestamp per side, with price ignored (the model uses
-only time and side).
+| Metric | Value |
+|---|---|
+| Gain over Poisson (train rates) | **3.395 nats/event** |
+| Gain over oracle Poisson (test rates) | **3.326 nats/event** |
 
-  -----------------------------------------------------------------------
-                      Count
-  ------------------- ---------------------------------------------------
-  Buy events          255,423
+Per-event NLL is not comparable across periods (densities in events/second shift with the rate); the difference from a Poisson baseline is the meaningful number. The Poisson baseline is deliberately weak — an hourly-rate Poisson is the fairer comparison and is on the roadmap.
 
-  Sell events         280,726
+**Diagnostics reject the single-kernel model.** Time-rescaled intervals z (should be i.i.d. Exp(1) if correct) on the test window: mean 0.832 (buy) / 0.796 (sell), max ≈35/47 vs ~12 expected. The uniform QQ plots plateau at ≈0.36 (buy) / 0.34 (sell) — and 1 − exp(−0.444) = 0.359, 1 − exp(−0.413) = 0.338 with the 21-day branching ratios. That match is structural: after an event, the model spends its whole excitation (integrated amount = branching ratio) within ~2 ms, so every real gap from a few ms to ~1 s maps to z just above the branching ratio. Real inter-arrival gaps are spread across many timescales; one exponential cannot represent that. Mean z < 1 additionally implicates the constant baseline (test period 49% busier).
 
-  Total events        536,149 (78.3% of raw prints; 149k prints shared an
-                      exact timestamp and side with another print)
+Interpretation, honestly bounded: same-side ms clustering could be one aggressive order printed as several fills (exact-timestamp merging does not remove fills stamped ms apart), algorithmic child-order bursts, or latency effects — this analysis does not distinguish them. Near-zero cross-excitation at 2 ms says nothing about minute/hour-scale interaction; a single 2 ms exponential cannot see it. That is exactly what the v5 extension is for.
 
-  Unique event        536,074
-  timestamps          
+---
 
-  Timestamps with     75
-  both a buy and a    
-  sell                
+## Ongoing extension: multi-kernel, 3 months (preliminary — unconverged)
 
-  Mean rate           0.0954 buys/s and 0.1048 sells/s
-  -----------------------------------------------------------------------
+`bivariate_hawkes_process_v5.ipynb` generalises the model: Aug–Oct 2026, **1.96M events**, 60d/32d split, per-source decay rates, K=3 sum-of-exponentials kernel, hourly time-varying baseline.
 
-**Note on merging.** Merging on exact microsecond equality removes
-prints of one order that were stamped at the same microsecond. Prints of
-the *same* taker order stamped a few microseconds or milliseconds apart
-are **not** merged and may still appear as same-side clustering (see
-Section 9).
+What it currently shows, with the caveats attached:
 
-------------------------------------------------------------------------
+- The 3-kernel fit's slowest component has an ~84 s timescale, and in that fit sell→buy cross-branching (~0.20) is much larger than buy→sell (~0.022), with spectral radius ~0.826 and sell→sell ~0.80. **If** this survives a converged refit, the correct headline becomes timescale-dependent: cross-excitation negligible at ms scale, material at minute scale.
+- **It has not survived anything yet:** all 3 starts hit `MAX_ITER=200` with gradient norms 213–448, NLL spread ~20 across starts, and sell-side outgoing branching saturated at its parameterisation boundary (≈1.000). These numbers are a direction for investigation, not results.
+- The model comparison is also confounded: the third specification changes kernels (1→3) *and* baseline (flat→hourly) simultaneously, with no 1-kernel/hourly or 3-kernel/flat ablations, and the Poisson baseline stays constant-rate even against the hourly model — inflating the apparent gain.
 
-## 3. Model
+Next steps for v5 are in the Roadmap. I would rather label this clearly than let an unconverged fit sit in the repo looking authoritative.
 
-Two event types, `b` (buy) and `s` (sell), with intensities:
+---
 
-``` text
+## Method
+
+Two event types, `b` (buy) and `s` (sell):
+
+```text
 λ_b(t) = μ_b + α_bb · E_b(t) + α_bs · E_s(t)
 λ_s(t) = μ_s + α_sb · E_b(t) + α_ss · E_s(t)
 
 E_k(t) = Σ_{t_i < t, type k}  exp(−β (t − t_i))        (one shared decay rate β)
 ```
 
--   `α_ij` is the instantaneous jump in the intensity of the first type
-    caused by one event of the second type (so `α_bs` is the effect of a
-    **sell** on the **buy** intensity). Units: events per second.
--   **Branching matrix** `B[i][j] = α_ij / β` = expected number of
-    type-i events triggered by one type-j event. Reported as
-    `[[bb, bs], [sb, ss]]` with rows = target intensity, columns =
-    source event.
--   **Stability.** The optimiser works on `z` and maps to parameters so
-    that each row sum of `B` lies in (0, 1): `row_sum = sigmoid(z)`,
-    `split = sigmoid(z)`, `β = exp(z)`. The spectral radius of a
-    non-negative matrix is at most its largest row sum, so every
-    candidate is stable. The bounds allow row sums up to about 0.9999,
-    so near-criticality was available to the optimiser and was not
-    chosen.
--   Estimation by maximum likelihood (L-BFGS-B, 6 to 12 starting points,
-    analytic gradients from PyTorch autograd).
-
-------------------------------------------------------------------------
-
-## 4. Implementation and validation
-
-**Computing the excitation in O(N).** The excitation is a sum over past
-events, `E_n = Σ_{k<n} c_k exp(−β (t_n − t_k))`. Writing
-`exp(−β(t_n − t_k)) = exp(−β t_n) · exp(β t_k)` turns it into a running
-sum, evaluated in the log domain with `torch.logcumsumexp`:
-
-``` text
-log E_n = −β t_n + logcumsumexp_k( β t_k + log c_k )      (over earlier events of that type only)
-```
-
-No N×N matrix is built. The data are processed in chunks with local
-times (so `β t` stays small) and the excitation state is carried between
-chunks, including the compensator across the gaps.
-
-**Checks that were run (all passed):**
-
-  -----------------------------------------------------------------------------------------------------
-  Check                                                        Result
-  ------------------------------------------------------------ ----------------------------------------
-  Excitation vs brute-force sum                                match to \~1e-8
-
-  Gradient finite and non-NaN                                  passed
-
-  `NLL(whole) == NLL(train) + NLL(test given carried state)`   difference −5.6e-11
-  on a 5,000-event slice                                       
-
-  Same fit with `batch_size` 5,000, 10,000, 15,000             NLL 105,303.243 to 105,303.247; β
-                                                               412.675, 412.686, 412.680; branching
-                                                               entries identical to 3 to 4 digits
-
-  Several random starts                                        NLL agrees to \~0.01 (relative 1e-7); no
-                                                               sign of multiple optima for this model
-                                                               class
+- `α_ij` = instantaneous jump in type-i intensity from one type-j event; branching `B[i][j] = α_ij / β`.
+- **Stability by parameterisation:** the optimiser works on unconstrained `z` mapped so each row sum of `B` lies in (0, 1) (`row_sum = sigmoid(z)`, split by sigmoid, `β = exp(z)`). Spectral radius ≤ largest row sum, so every candidate is stable — and near-criticality was reachable but not chosen.
+- **O(N) excitation:** `E_n = Σ_{k<n} c_k exp(−β(t_n − t_k))` factorises as `exp(−β t_n) · Σ c_k exp(β t_k)`, evaluated in the log domain with `torch.logcumsumexp` — no N×N matrix. Data are processed in chunks with local times (keeping βt small), excitation state and compensator carried across chunk boundaries and gaps, float64 throughout. This is what makes ~0.5–2M-event MLE with autograd gradients practical on a GPU.
+- Estimation: maximum likelihood, L-BFGS-B, multiple starts, analytic gradients via PyTorch autograd.
 
-  Recomputed training NLL equals the fit's own NLL             `train_nll_matches_fit = True`
+Formulas (likelihood, compensator, state carry, time-rescaling) are in the Appendix.
 
-  Fitted stationary rates reproduce the data                   0.095361 and 0.104811 vs observed
-                                                               0.095364 and 0.104811 events/s
-  -----------------------------------------------------------------------------------------------------
+---
 
-**Limits of these checks.** The excitation check used β = 50, far below
-the fitted β ≈ 413, so at most test points the excitation was ≈ 0 and
-the comparison is only informative at the first few events. The
-train/test carried state at the cutoff is ≈ 0 with a 2 ms memory
-(2.8e-142 for buys), so the out-of-sample run does not exercise the
-carry logic; the slice identity check does.
+## Validation
 
-**Bug history.** A first version computed the excitation with a scan
-that passed the buy and sell streams as the two components of a single
-recurrence, so the true decay factor was never applied. Its fit showed
-one column of the branching matrix near zero and a 0.46 buy→sell entry.
-On simulated, perfectly symmetric data the buggy code gave
-`[[0.25, 0], [0.35, 0]]` against a true `[[0.30, 0.15], [0.15, 0.30]]`.
-The corrected code recovers the symmetric truth. All results in this
-README use the corrected code.
+I do not trust a likelihood I have not tried to break. Checks run (all passed for the canonical model; v5 carries an extended self-test):
 
-------------------------------------------------------------------------
-
-## 5. Results: full-month fit
-
-  Parameter                 Value
-  ------------------------- ---------------------------
-  μ_buy, μ_sell             0.0480, 0.0591 per second
-  α_bb, α_bs                202.64, 1.954 per second
-  α_sb, α_ss                1.705, 178.40 per second
-  β                         412.68 per second
-  Negative log-likelihood   105,303.24
+- **Excitation vs brute-force sum:** match to ~1e-8 (caveat: checked at β=50, below the fitted 413, so mostly informative at early events — noted, to strengthen).
+- **Segment/chunk identity:** `NLL(whole) == NLL(train) + NLL(test | carried state)` to −5.6e-11 on a 5,000-event slice — exercises the state-carry logic that the real OOS run barely touches (2 ms memory ⇒ carried state ≈ 0 at the cutoff).
+- **Batch-size invariance:** chunk sizes 5k/10k/15k give NLL 105,303.243–105,303.247, β identical to 3–4 digits.
+- **Multiple starts:** NLL agrees to ~0.01; no sign of multiple optima in this model class.
+- **Stationary rates:** fitted model reproduces observed buy/sell rates to ~5 decimal places.
+- **v5 self-test:** cross-excitation direction on a hand-computed case, engine NLL vs brute-force reference on simulated data, segment-chaining identity, autograd vs finite-difference gradients, time-rescaling at true parameters.
+- **Out-of-sample design:** parameters fit on train only, state carried into test, oracle-Poisson comparison to separate clustering gain from rate gain.
 
-**Branching matrix** `[[bb, bs], [sb, ss]]`:
-
-``` text
-[[0.4910, 0.0047],
- [0.0041, 0.4323]]          spectral radius = 0.4914
-```
-
-  -----------------------------------------------------------------------
-  Derived quantity                  Buy                Sell
-  --------------------------------- ------------------ ------------------
-  Same-side branching               0.491              0.432
-
-  Cross-side branching              0.0047 (sell→buy)  0.0041 (buy→sell)
+**Bug postmortem (kept deliberately).** A first likelihood version passed the buy and sell streams as two components of a single recurrence, so the decay factor was never correctly applied. It produced a spurious one-directional 0.46 buy→sell excitation. I caught it by fitting simulated, perfectly symmetric data: buggy code returned `[[0.25, 0], [0.35, 0]]` against truth `[[0.30, 0.15], [0.15, 0.30]]`; corrected code recovers the symmetric truth. All numbers in this README are from the corrected code; the earlier numbers are discarded. Simulation-based validation is now my default for any point-process likelihood.
 
-  Same : cross ratio                104 : 1            105 : 1
+---
 
-  Mean cluster size 1/(1 − B_ii)    1.96               1.76
+## Limitations
 
-  Memory time constant 1/β          2.4 ms             2.4 ms
+1. **No uncertainty quantification.** No standard errors, CIs, or bootstrap — and cross-terms move 2–4× across windows. Every branching number above needs an interval next to it.
+2. **Merge-window sensitivity not tested (the make-or-break check).** Only exactly-equal timestamps are merged. If same-side excitation collapses when merging within 100 µs / 1 ms / 5 ms, the ms clustering is largely parent-order splitting, not herding. Until this is run, the mechanism behind same-side dominance is unresolved.
+3. **Single instrument, spot only, prints not orders.** BTCEUR is thinner than dollar pairs and may be shaped by cross-venue arbitrage; one parent order generates many prints.
+4. **This does not test the unified theory.** Price and quantity are discarded (no marks); there is no volatility analysis, no sign-autocorrelation decay, no Hurst exponent, no κ estimation under the theory's assumptions, and no citation trail to the specific paper yet. It tests a Hawkes model *motivated by* the theory. The theory's setting is near-critical with long (power-law) memory; spectral radius 0.49 at ms scale says nothing about criticality at longer scales — and the QQ diagnostics show misspecification in exactly that dimension.
+5. **Identifiability in v5:** slow kernel (~84 s) vs hourly baseline vs regime shifts are partially confounded; per-source β (v5) vs shared β (canonical) is a modelling change that needs explicit justification and ablation.
+6. **Diagnostics incomplete:** no residual autocorrelation, no KS p-values (distance only in v5), no mean-z-by-hour, no trade-ID contiguity / gap / outage checks (relevant to the z ≈ 35–47 outliers — data gaps vs quiet hours not yet distinguished). Simultaneous buy+sell timestamps (75 in October; 282 in v5) are treated as non-interacting — defensible, now disclosed.
+7. **Not a trading result.** No price information, nothing here shows a profitable strategy.
 
-  Half-life ln2/β                   1.7 ms             1.7 ms
-  -----------------------------------------------------------------------
+---
 
-**Same-side share.** Normalising each column by its sum, same-side
-excitation is about 98 to 99% of the total (0.4910 / (0.4910 + 0.0041) ≈
-0.992). In the paper's notation this corresponds to a very high κ (≈
-0.98), but note that the paper defines κ under the assumption that the
-*sum* channel is critical; here the sum is ≈ 0.49, so only the *ratio*
-is comparable.
+## Roadmap
 
-### Stability of the estimates across windows
+1. **Converged v5 refit + ablations:** raise iteration cap, warm-start 3-kernel from 1-kernel, assert gradient norm and check boundary saturation before quoting any branching ratio; add the missing 1-kernel/hourly and 3-kernel/flat specs; hourly-Poisson baseline for fair comparison.
+2. **Uncertainty:** day-block bootstrap (or Hessian-based SEs), reported next to every branching estimate, especially cross-terms.
+3. **Merge-window robustness:** refit merging same-side prints within 100 µs / 1 ms / 5 ms; day-level fits; trade-ID contiguity and price-level checks on clustered prints.
+4. **Diagnostics completion:** mean z by hour/day, locate largest-z intervals in time (data gaps?), plateau-band interval share, lag-1 autocorrelation of z, KS test for Exp(1).
+5. **Link back to the theory:** sign-autocorrelation decay and Hurst exponent of aggregate signed flow on the same data; compare with long-memory kernel implications; add proper citations.
+6. **Packaging:** extract the engine into a `.py` module with the self-test as pytest, pinned `requirements.txt`, data-download script with checksums, QQ figures embedded in this README, rename/archive exploratory notebooks.
 
-  ----------------------------------------------------------------------------------
-  Fit                    β       bb      ss      bs       sb       Spectral radius
-  ---------------------- ------- ------- ------- -------- -------- -----------------
-  Full month (31 days)   412.7   0.491   0.432   0.0047   0.0041   0.491
+---
 
-  First 21 days          479.5   0.444   0.413   0.0020   0.0011   0.444
-  ----------------------------------------------------------------------------------
+## Repo guide
 
-The same-side entries move by about 10% and β by about 15%. The cross
-entries move by a factor of 2 to 4, so only their order of magnitude can
-be stated. **No standard errors have been computed yet.**
+| File | Status |
+|---|---|
+| `bivariate_hawkes_proces.ipynb` | **Canonical.** October 2026 single-kernel study behind every validated number above. (Filename typo is mine; renaming is on the roadmap — content is the deliverable.) |
+| `bivariate_hawkes_process_v5.ipynb` | **Work in progress.** 3-month multi-kernel extension; self-tests are solid, headline fit is unconverged — see status section above before quoting anything from it. |
+| `first_unified_theory_implementaition.ipynb` | **Exploration / lab notebook.** Interarrival and gap analysis, univariate fits, and the earlier buggy likelihood discussed in the postmortem. Kept for provenance; contains stale outputs (e.g. β pinned at a bound) and is not a deliverable. |
 
-------------------------------------------------------------------------
+Notebooks currently carry minimal narrative markdown (mostly code + outputs); this README is the narrative. Extracting the engine into a module is roadmap item 6.
 
-## 6. Out-of-sample evaluation
+---
 
-**Design.** Train on the first 21 days (1,814,400 s), test on the
-remaining 10 days (864,000 s). Parameters are fitted on the training
-window only. The training excitation state at the cutoff is carried into
-the test window.
+## Reproducibility
 
-  -----------------------------------------------------------------------
-  Metric                            Value
-  --------------------------------- -------------------------------------
-  Training events                   314,031 (0.173 events/s)
+Honest status: **not yet one-command reproducible.** Data are not in the repo and there is no download script or pinned requirements file yet; notebooks assume Colab-style paths (`/content/...`) and a CUDA GPU.
 
-  Test events                       222,118 (0.257 events/s, **49%
-                                    busier**)
+What you need to rerun the canonical study:
 
-  Train NLL (per event)             170,520.4 (0.543)
+1. Binance spot trade archive file `BTCEUR-trades-2026-10.csv` (columns: trade_id, price, qty, quote_qty, timestamp µs, is_buyer_maker, is_best_match), placed at the path in the first data cell (edit as needed).
+2. Python with PyTorch (CUDA used here), NumPy, pandas, SciPy, matplotlib, seaborn.
+3. Run `bivariate_hawkes_proces.ipynb` cells in order: imports → data/signing → event construction → GPU tensors → excitation/likelihood → batched fit → validation checks → out-of-sample → time-rescaling → QQ plots.
+4. Do **not** pass the full-month fit to the out-of-sample function; that leaks the test period. Restart the runtime after redefining the likelihood to clear stale definitions.
 
-  Test NLL (per event)              −61,399.4 (−0.276)
+Roadmap item 6 (module + pytest + pinned requirements + data script with checksums) is what turns this into a fresh-clone-runnable repo.
 
-  Poisson NLL with training rates   692,728.2
+---
 
-  Poisson NLL with test rates       677,309.0
-  (oracle)                          
+## Skills demonstrated
 
-  **Gain over Poisson, per event**  **3.395 nats**
+Point-process modelling (bivariate Hawkes MLE at 0.5–2M event scale) · O(N) likelihood engineering (`logcumsumexp` excitation, chunked state carry, float64 numerics) · GPU/autograd optimisation with stability-by-parameterisation · simulation-based validation and bug postmortems · out-of-sample evaluation design (oracle baselines, leakage awareness) · time-rescaling diagnostics and structural interpretation of QQ plots · honest reporting of negative/diagnostic results · market microstructure data handling (aggressor signing, print merging and its confounds)
 
-  Gain over oracle Poisson, per     3.326 nats
-  event                             
-  -----------------------------------------------------------------------
+---
 
-**Reading these numbers.**
+## Appendix: formulas and data details
 
--   **NLL per event is not comparable between periods.** The densities
-    are in events per second, so the log-likelihood can be positive (the
-    NLL negative) and shifts with the event rate. The test period is 49%
-    busier, so its per-event NLL is lower for that reason alone. The
-    *difference from a Poisson baseline* is the meaningful number. The
-    consistency check holds: train + test NLL under the 21-day
-    parameters is 109,121, against 105,303 for the in-sample full-month
-    fit.
--   **The gain of 3.4 nats per event is large because the clustering is
-    large.** A gain of 3.3 over the oracle Poisson shows that it comes
-    from the ms-scale clustering and not from the test period's higher
-    rate.
--   **The Poisson baseline is deliberately weak.** A Poisson process
-    with a time-varying rate (for example hourly) is the fairer
-    comparison and has not been run.
-
-------------------------------------------------------------------------
-
-## 7. Time-rescaling diagnostics and QQ plots
-
-**Method.** If the model is correct, the integrated intensity between
-consecutive events of the same type, `z_i = ∫_{t_{i−1}}^{t_i} λ(s) ds`,
-is i.i.d. Exp(1). Then `u_i = 1 − exp(−z_i)` is Uniform(0, 1). The
-intervals were computed on the test window with the 21-day parameters
-(103,716 buy intervals, 118,402 sell intervals). The interval code was
-reviewed and is correct: it uses the state after each event, the
-closed-form integral of the exponential decay, and cumulative
-differences at the events of one type.
-
-  ----------------------------------------------------------------------------
-                Buy     Sell    Expected if the model were right
-  ------------- ------- ------- ----------------------------------------------
-  Mean of z     0.832   0.796   1.000
-
-  Maximum of z  ≈ 35    ≈ 47    ≈ 12.2 and 12.4 (largest of n Exp(1) draws)
-  ----------------------------------------------------------------------------
-
-Mean z below 1 means the observed event count exceeds the model's
-predicted count by about 20% (buys) and 26% (sells) in the test window.
-
-### Exponential QQ plots
-
-**Buy exponential QQ plot** · **Sell exponential QQ plot**
-
-  ------------------------------------------------------------------------
-  Region        What is seen (values read     Meaning
-                from the plots, approximate)  
-  ------------- ----------------------------- ----------------------------
-  Theoretical   Points sit slightly **below** More short rescaled
-  quantiles up  the diagonal                  intervals than Exp(1),
-  to ≈ 3                                      consistent with mean z \< 1
-
-  Quantiles ≈ 4 Points curve **above** the    Heavier upper tail than
-  to 8          diagonal                      exponential
-
-  Quantiles ≈ 9 Empirical ≈ 20 to 35 (buy), ≈ A handful of very long
-  to 12         20 to 47 (sell) at            intervals relative to what
-                theoretical ≈ 9 to 12         the model expects
-  ------------------------------------------------------------------------
-
-### Uniform QQ plots
-
-**Buy uniform QQ plot** · **Sell uniform QQ plot**
-
-  ---------------------------------------------------------------------------------
-  Region        What is seen                                Meaning
-  ------------- ------------------------------------------- -----------------------
-  Whole range   Curve lies **below** the diagonal, by up to The rescaled intervals
-                about 0.15 to 0.2 in the middle             are stochastically too
-                                                            small (mean z \< 1)
-
-  **Plateau**   The curve is flat near **0.36 (buy)** and   A point-mass-like lump
-                **0.34 (sell)** over a stretch of roughly   in z at one value
-                0.35 to 0.5 theoretical probability         (explained below)
-  ---------------------------------------------------------------------------------
-
-### Why the plateau sits where it does
-
-After an event of type k, the excitation adds a fixed amount to the
-integrated intensity, `∫ α e^{−βs} ds = α/β`, which equals the branching
-ratio. For any next same-side event that arrives *long after the
-excitation has died* (gap ≫ 1/β ≈ 2 ms), the rescaled interval is
-approximately:
-
-``` text
-z ≈ (branching ratio) + μ · gap
-```
-
-so every gap between a few milliseconds and about a second lands in a
-narrow band just above the branching ratio, however different the gaps
-are in real time. With the 21-day parameters the branching ratios are
-0.444 (buy) and 0.413 (sell), which map to:
-
-``` text
-u = 1 − exp(−0.444) = 0.359   (buy)         u = 1 − exp(−0.413) = 0.338   (sell)
-```
-
-These match the plateau heights in the plots. This is a structural
-signature of the model's *shape*: it spends the whole excitation within
-about 2 ms, while the real inter-arrival gaps are spread across many
-time scales. (This reading is derived from the fitted numbers and the
-plots; the fraction of intervals in the band has not been counted
-directly.)
-
-### What the diagnostics say about the model
-
-  ------------------------------------------------------------------------------
-  Observation      Most likely cause                Status
-  ---------------- -------------------------------- ----------------------------
-  Plateau at 1 −   **One decay rate** (single       Strongly suggested by the
-  exp(−branching   exponential, shared β) cannot    arithmetic above
-  ratio)           represent memory at several time 
-                   scales                           
-
-  Mean z ≈ 0.8,    **Constant baseline μ** cannot   Consistent, not yet tested
-  test busier by   follow changes in overall        
-  49%              activity between periods         
-
-  Very large z (35 Long quiet gaps where the model  Not yet tested. If
-  and 47)          still expects events: a baseline baseline-only, z = 35 and 47
-                   that is too high in quiet hours, correspond to gaps of about
-                   or **gaps in the data**          756 s (buy) and 895 s (sell)
-  ------------------------------------------------------------------------------
-
-None of these are fixed by adding more data to the same model.
-
-------------------------------------------------------------------------
-
-## 8. Interpretation
-
--   **Hypotheses for the same-side clustering at about 2 ms** (not
-    distinguished by this analysis):
-    1.  one aggressive order consuming several resting orders, printed
-        as several fills whose timestamps differ by more than the
-        exact-timestamp merging removes;
-    2.  algorithmic child orders sent in quick bursts in one direction;
-    3.  latency-driven bursts across venues or order books.
--   **Why cross excitation is tiny.** A buy does not noticeably trigger
-    a sell within milliseconds. At this time scale buys and sells behave
-    almost like two separate processes.
--   **What a near-zero cross term does not show.** It says nothing about
-    *longer-horizon* interaction. A single 2 ms exponential cannot see
-    minute-scale or hour-scale dependence.
-
-------------------------------------------------------------------------
-
-## 9. Limitations and what this does not show
-
-1.  **One instrument, one month, spot only.** BTCEUR is a thinner pair
-    than the dollar-denominated ones and may be shaped by arbitrage with
-    other books.
-2.  **Trade prints, not orders.** The model counts executions. A single
-    parent order can generate many prints.
-3.  **Single exponential kernel.** The paper's setting is near-critical
-    with long (power-law) memory. The spectral radius here, 0.49, is
-    measured at the ms scale and **says nothing about near-criticality
-    at longer scales**; the QQ plots indicate the model is misspecified
-    in exactly the dimension the paper cares about.
-4.  **Constant baseline.** No intraday or day-of-week pattern is
-    modelled.
-5.  **No uncertainty estimates.** In particular the cross terms (0.001
-    to 0.005 across windows) need confidence intervals.
-6.  **Merging rule.** Only exactly equal timestamps are merged.
-    Sensitivity to a merge window has not been tested.
-7.  **The out-of-sample baseline is weak** (homogeneous Poisson).
-8.  **Not a trading result.** Nothing here shows a profitable strategy,
-    and the model uses no price information.
-
-------------------------------------------------------------------------
-
-## 10. Next steps (not yet done)
-
-1.  **Diagnostics on the existing fit**
-    -   Mean z by hour of day and by day (should be ≈ 1 everywhere if
-        the baseline were adequate).
-    -   Locate the largest z values in time and check for data gaps or
-        maintenance windows.
-    -   Count the share of intervals in the plateau band (z within 0.9
-        to 1.2 times the branching ratio).
-    -   Lag-1 autocorrelation of z, and a KS statistic for Exp(1).
-2.  **Model changes**
-    -   Replace the single exponential by a **sum of 3 to 5
-        exponentials** with rates spread from about 1 per millisecond to
-        about 1 per hour (keeps the O(N) recursion), or a power-law
-        kernel.
-    -   Add a **time-varying baseline** (piecewise-constant by hour of
-        day).
-3.  **Robustness**
-    -   Merge same-side prints within 100 µs, 1 ms and 5 ms and refit.
-        If same-side excitation falls sharply, the clustering is largely
-        order splitting and not herding.
-    -   Day-level fits and a block bootstrap by day for the branching
-        ratios, especially the cross terms.
-    -   Check trade-ID contiguity and price levels of clustered prints.
-4.  **Better baselines**: Poisson with an hourly rate; the univariate
-    Hawkes model.
-5.  **Link back to the paper**: estimate the sign-autocorrelation decay
-    and the Hurst exponent of aggregate signed flow on the same month,
-    and compare with what a kernel with long memory would imply.
-
-------------------------------------------------------------------------
-
-## 11. Reproducing
-
-1.  Place `BTCEUR-trades-2026-10.csv` in `/content/` (or edit the path
-    in the first data cell).
-2.  Run the notebook cells in order: imports, data loading and signing,
-    event construction, GPU tensors, the excitation and likelihood
-    functions, the batched fit, the validation checks, the out-of-sample
-    function, the time-rescaling function, then the QQ plots.
-3.  Requirements: Python with PyTorch (CUDA GPU used here), NumPy,
-    pandas, SciPy, matplotlib, seaborn.
-4.  Do **not** pass the full-month fit to the out-of-sample function as
-    `fit_result`; it would leak the test period.
-5.  Restart the runtime after redefining the likelihood function to
-    clear any stale definition.
-
-------------------------------------------------------------------------
-
-## Appendix: formulas
+**Data details (canonical study).** Period 2026-10-01 00:00:01 to 2026-10-31 23:59:58 UTC (T = 2,678,397 s ≈ 31.0 days), microsecond timestamps, 685,061 raw trades, no missing values after cleaning. Event construction merges prints on (timestamp, side), price ignored: 255,423 buy events, 280,726 sell events, 536,149 total (78.3% of prints; 149k prints shared an exact timestamp and side), 536,074 unique event timestamps, 75 timestamps with both sides. Mean rates 0.0954 buys/s, 0.1048 sells/s. Merging removes same-microsecond prints of one order; same-order prints stamped µs–ms apart are not merged (see Limitations 2).
 
 **Log-likelihood** over `[0, T]` with events `t_n` of type `k_n`:
 
-``` text
+```text
 log L = Σ_n log λ_{k_n}(t_n)  −  ∫_0^T (λ_b + λ_s) dt
 
 ∫_0^T (λ_b + λ_s) dt = (μ_b + μ_s) T
@@ -522,11 +176,17 @@ log L = Σ_n log λ_{k_n}(t_n)  −  ∫_0^T (λ_b + λ_s) dt
                         + (α_bs + α_ss)/β · Σ_{sell events} (1 − e^{−β(T − t_i)})
 ```
 
-**Carrying state between windows.** The state just after the last event
-is decayed by `exp(−β · gap)` to the next window's first event, and the
-compensator over the gap is
+**Excitation in O(N):**
+
+```text
+log E_n = −β t_n + logcumsumexp_k( β t_k + log c_k )      (over earlier events of that type only)
+```
+
+with chunk-local times and excitation state carried between chunks, including the compensator across gaps.
+
+**Carrying state between windows.** The state just after the last event is decayed by `exp(−β · gap)` to the next window's first event, and the compensator over the gap is
 `(μ_b + μ_s) · gap + [(α_bb + α_sb) · E_b + (α_bs + α_ss) · E_s] · (1 − e^{−β · gap})/β`.
 
-**Time-rescaled intervals.** Between consecutive buy events at `t_{i−1}`
-and `t_i`: `z_i = ∫ λ_b ds`, evaluated in closed form from the
-post-event excitation states and the decay factor `(1 − e^{−β Δt})/β`.
+**Time-rescaled intervals.** Between consecutive buy events at `t_{i−1}` and `t_i`: `z_i = ∫ λ_b ds`, evaluated in closed form from the post-event excitation states and the decay factor `(1 − e^{−β Δt})/β`. If the model is correct, `z_i` are i.i.d. Exp(1) and `u_i = 1 − exp(−z_i)` is Uniform(0, 1). The plateau argument: for gaps ≫ 1/β, `z ≈ branching ratio + μ·gap`, so `u` piles up near `1 − exp(−branching ratio)`.
+
+**Out-of-sample numbers (21d train / 10d test).** Train NLL 170,520.4 (0.543/event); test NLL −61,399.4 (−0.276/event; negative because densities are per-second and the test period is busier); Poisson NLL 692,728.2 (train rates), 677,309.0 (oracle test rates). Consistency: train + test NLL under 21-day parameters = 109,121 vs 105,303 in-sample full-month. Time-rescaling intervals: 103,716 buy, 118,402 sell; mean z 0.832/0.796, max z ≈35/47 (baseline-only gaps of ≈756 s / 895 s). Exponential QQ: below diagonal to theoretical ≈3, above diagonal ≈4–8, empirical ≈20–35 (buy) / 20–47 (sell) at theoretical ≈9–12. Uniform QQ: below diagonal by up to ~0.15–0.2 mid-range, plateau ≈0.36/0.34 over theoretical ~0.35–0.5.
